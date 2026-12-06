@@ -1,4 +1,3 @@
-
 /* =========================
    HERYTECH – Mobile-first
    Resume + per-session Nali travel
@@ -10,8 +9,13 @@ const MAX_DAYS_PER_WEEK = 6;
 const ENFORCE_WEEKLY_LIMIT = false;
 
 const VOICE_LANG = {
-  en: "en-US", fr: "fr-FR", es: "es-ES", zh: "zh-CN",
-  ja: "ja-JP", ru: "ru-RU", mg: "mg-MG"
+  en: "en-US",
+  fr: "fr-FR",
+  es: "es-ES",
+  zh: "zh-CN",
+  ja: "ja-JP",
+  ru: "ru-RU",
+  mg: "mg-MG"
 };
 
 const SKIP_SILENCE_MS = 900;
@@ -47,8 +51,18 @@ let workout = {
   currentSport: null,
   sportMode: "random",
   exerciseMode: "random",
+
+  // Actual measurements for this session only.
   weight: 0,
   height: 0,
+  bmi: null,
+  measurementAt: null,
+  previousWeight: 0,
+
+  // Reference values are not session measurements.
+  referenceWeight: 0,
+  referenceHeight: 0,
+
   queue: [],
   queueSport: null,
   ex: null,
@@ -173,8 +187,12 @@ request.onsuccess = async (e) => {
   trainings = await loadTrainings();
 
   installSessionControls();
-  syncMeasurementInputs();
   updateTrainingFooter();
+
+  // Recover last known measurements from existing records.
+  // No database migration or historical record modification.
+
+  await syncMeasurementInputs();
 
   if (trainings?.sports) {
     sportSel.replaceChildren();
@@ -311,6 +329,20 @@ function installSessionControls() {
     .hery-session-options input,
     .hery-session-options select {
       padding:8px 10px;
+      min-width:0;
+    }
+
+    .hery-session-options input::placeholder {
+      color:var(--muted);
+      opacity:.8;
+      font-size:13px;
+    }
+
+    .hery-measurement-note {
+      color:var(--muted);
+      font-size:11px;
+      margin:0;
+      line-height:1.4;
     }
 
     .hery-hist-right {
@@ -362,6 +394,18 @@ function installSessionControls() {
       font-size:12px;
       white-space:nowrap;
       font-variant-numeric:tabular-nums;
+    }
+
+    .hery-bmi {
+      display:flex;
+      flex-direction:column;
+      align-items:flex-end;
+      gap:2px;
+    }
+
+    .hery-bmi-date {
+      font-size:10px;
+      color:var(--muted);
     }
 
     .hery-current-weight[hidden],
@@ -488,6 +532,10 @@ function installSessionControls() {
       .hery-history-weight {
         font-size:11px;
       }
+
+      .hery-bmi-date {
+        font-size:9px;
+      }
     }
   `;
 
@@ -513,7 +561,7 @@ function installSessionControls() {
     <div class="hery-measurements">
 
       <label class="field">
-        <span>Weight (kg)</span>
+        <span>Weight (kg) — optional</span>
 
         <input
           id="sessionWeight"
@@ -521,12 +569,13 @@ function installSessionControls() {
           min="0"
           step="any"
           inputmode="decimal"
-          value="0"
+          placeholder="0"
+          autocomplete="off"
         />
       </label>
 
       <label class="field">
-        <span>Height (cm)</span>
+        <span>Height (cm) — optional</span>
 
         <input
           id="sessionHeight"
@@ -534,11 +583,16 @@ function installSessionControls() {
           min="0"
           step="any"
           inputmode="decimal"
-          value="0"
+          placeholder="0"
+          autocomplete="off"
         />
       </label>
 
     </div>
+
+    <p class="hery-measurement-note">
+      Leave empty if not measured today.
+    </p>
   `;
 
   sportSel.closest(".row").after(container);
@@ -689,6 +743,8 @@ function installTravelViewerControls() {
   }
 }
 
+/* ---------- MEASUREMENT UTILITIES ---------- */
+
 function normalizeMeasurement(value) {
   const n = Number(value);
 
@@ -697,27 +753,328 @@ function normalizeMeasurement(value) {
     : 0;
 }
 
+function normalizeMeasurementDate(value) {
+  const n = Number(value);
+
+  return (
+    Number.isFinite(n) &&
+    n > 0 &&
+    !Number.isNaN(new Date(n).getTime())
+  )
+    ? n
+    : null;
+}
+
 function formatMeasurement(value) {
   return new Intl.NumberFormat(undefined, {
     maximumFractionDigits: 2
   }).format(value);
 }
 
-function syncMeasurementInputs() {
-  if (sessionWeightEl) {
-    sessionWeightEl.value = String(
-      normalizeMeasurement(profile?.weight)
+function formatMeasurementDate(value) {
+  const timestamp = normalizeMeasurementDate(value);
+
+  if (!timestamp) return "";
+
+  return new Date(timestamp).toLocaleDateString(
+    undefined,
+    {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric"
+    }
+  );
+}
+
+function calculateBmi(rawWeight, rawHeight) {
+  const weight = normalizeMeasurement(rawWeight);
+  const height = normalizeMeasurement(rawHeight);
+
+  if (!weight || !height) return null;
+
+  const bmi = weight / ((height / 100) ** 2);
+
+  return Number.isFinite(bmi) && bmi > 0
+    ? bmi
+    : null;
+}
+
+function getRecordMeasurementDate(record) {
+  // New records use the actual measurement timestamp.
+  // Legacy records fall back to their session date.
+
+  return (
+    normalizeMeasurementDate(record?.measurementAt) ||
+    normalizeMeasurementDate(record?.date) ||
+    null
+  );
+}
+
+function getRecordBmi(record) {
+  const weight = normalizeMeasurement(record?.weight);
+
+  if (!weight) return null;
+
+  // New records explicitly distinguish measured and missing BMI.
+  // Legacy records may contain weight and height without a BMI field.
+
+  if (
+    Object.prototype.hasOwnProperty.call(record, "bmi")
+  ) {
+    return normalizeMeasurement(record.bmi) || null;
+  }
+
+  return calculateBmi(
+    record.weight,
+    record.height
+  );
+}
+
+/* ---------- LAST KNOWN MEASUREMENTS ---------- */
+
+function getMeasurementReference(items = []) {
+  const sorted = [...items].sort(
+    (a, b) =>
+      (getRecordMeasurementDate(b) || 0) -
+      (getRecordMeasurementDate(a) || 0)
+  );
+
+  // Ignore sessions without a weight measurement.
+
+  const measuredWeights = sorted.filter(
+    (item) => normalizeMeasurement(item.weight) > 0
+  );
+
+  const latestWeightRecord =
+    measuredWeights[0] || null;
+
+  const previousWeightRecord =
+    measuredWeights[1] || null;
+
+  const historyWeight = normalizeMeasurement(
+    latestWeightRecord?.weight
+  );
+
+  const historyWeightDate =
+    getRecordMeasurementDate(latestWeightRecord);
+
+  let weight = normalizeMeasurement(profile?.weight);
+
+  let weightMeasuredAt = normalizeMeasurementDate(
+    profile?.weightMeasuredAt
+  );
+
+  let previousWeight = normalizeMeasurement(
+    profile?.previousWeight
+  );
+
+  // Recover the last recorded weight if the profile was
+  // previously overwritten with zero, or history is newer.
+
+  if (
+    historyWeight &&
+    (
+      !weight ||
+      !weightMeasuredAt ||
+      (historyWeightDate || 0) > weightMeasuredAt
+    )
+  ) {
+    weight = historyWeight;
+
+    weightMeasuredAt = historyWeightDate;
+
+    previousWeight = normalizeMeasurement(
+      previousWeightRecord?.weight ||
+      latestWeightRecord?.previousWeight
     );
+  }
+
+  // Existing profile values without a historical session
+  // remain usable as reference measurements.
+
+  let height = normalizeMeasurement(
+    profile?.height
+  );
+
+  let heightMeasuredAt = normalizeMeasurementDate(
+    profile?.heightMeasuredAt
+  );
+
+  const latestHeightRecord = sorted.find(
+    (item) => {
+      if (!normalizeMeasurement(item.height)) {
+        return false;
+      }
+
+      // New records distinguish an entered height from
+      // a reused reference height.
+
+      if (
+        Object.prototype.hasOwnProperty.call(
+          item,
+          "heightMeasured"
+        )
+      ) {
+        return item.heightMeasured === true;
+      }
+
+      return true;
+    }
+  );
+
+  if (latestHeightRecord) {
+    const historyHeightDate =
+      getRecordMeasurementDate(latestHeightRecord);
+
+    if (
+      !height ||
+      (
+        heightMeasuredAt &&
+        (historyHeightDate || 0) > heightMeasuredAt
+      )
+    ) {
+      height = normalizeMeasurement(
+        latestHeightRecord.height
+      );
+
+      heightMeasuredAt = historyHeightDate;
+    }
+  }
+
+  // Recover an existing BMI snapshot from the profile.
+
+  let lastBmi = null;
+
+  if (
+    normalizeMeasurement(profile?.lastBmi?.value)
+  ) {
+    lastBmi = {
+      value: Number(profile.lastBmi.value),
+
+      measuredAt: normalizeMeasurementDate(
+        profile.lastBmi.measuredAt
+      ),
+
+      weight: normalizeMeasurement(
+        profile.lastBmi.weight
+      ),
+
+      height: normalizeMeasurement(
+        profile.lastBmi.height
+      )
+    };
+  }
+
+  // Search for the most recent session containing a BMI.
+
+  for (const item of sorted) {
+    const value = getRecordBmi(item);
+
+    if (!value) continue;
+
+    const measuredAt =
+      getRecordMeasurementDate(item);
+
+    const historicalBmi = {
+      value,
+
+      measuredAt,
+
+      weight: normalizeMeasurement(
+        item.weight
+      ),
+
+      height: normalizeMeasurement(
+        item.height
+      )
+    };
+
+    if (
+      !lastBmi ||
+      (measuredAt || 0) >
+        (lastBmi.measuredAt || 0)
+    ) {
+      lastBmi = historicalBmi;
+    }
+
+    break;
+  }
+
+  // Compatibility with profiles created before BMI snapshots.
+  // Never invent a date when the original date is unknown.
+
+  if (!lastBmi && profile) {
+    const legacyWeight =
+      normalizeMeasurement(profile.weight);
+
+    const legacyHeight =
+      normalizeMeasurement(profile.height);
+
+    const legacyBmi = calculateBmi(
+      legacyWeight,
+      legacyHeight
+    );
+
+    if (legacyBmi) {
+      lastBmi = {
+        value: legacyBmi,
+
+        measuredAt: normalizeMeasurementDate(
+          profile.weightMeasuredAt
+        ),
+
+        weight: legacyWeight,
+        height: legacyHeight
+      };
+    }
+  }
+
+  return {
+    weight,
+    height,
+    weightMeasuredAt,
+    heightMeasuredAt,
+    previousWeight,
+    lastBmi
+  };
+}
+
+async function syncMeasurementInputs(
+  reference = null
+) {
+  // Never prefill an actual measurement with an old value.
+  // The last known value is displayed only as a placeholder.
+
+  const ref = reference || getMeasurementReference(
+    await getHistoryAll()
+  );
+
+  if (sessionWeightEl) {
+    sessionWeightEl.value = "";
+
+    sessionWeightEl.placeholder =
+      ref.weight > 0
+        ? `Last: ${formatMeasurement(ref.weight)} kg`
+        : "0";
   }
 
   if (sessionHeightEl) {
-    sessionHeightEl.value = String(
-      normalizeMeasurement(profile?.height)
-    );
+    sessionHeightEl.value = "";
+
+    sessionHeightEl.placeholder =
+      ref.height > 0
+        ? `Last: ${formatMeasurement(ref.height)} cm`
+        : "0";
   }
+
+  return ref;
 }
 
-function populateExerciseOptions(preferred = "random") {
+/* ---------- EXERCISE SELECTION ---------- */
+
+function populateExerciseOptions(
+  preferred = "random"
+) {
   if (!exerciseSel) return;
 
   exerciseSel.replaceChildren();
@@ -730,6 +1087,7 @@ function populateExerciseOptions(preferred = "random") {
   exerciseSel.appendChild(option);
 
   const sports = trainings?.sports || {};
+
   const mode = sportSel.value;
 
   const keys =
@@ -748,9 +1106,11 @@ function populateExerciseOptions(preferred = "random") {
       opt.value = JSON.stringify([sport, index]);
 
       opt.textContent =
-        (mode === "random"
-          ? `${capitalize(sport)} • `
-          : "") +
+        (
+          mode === "random"
+            ? `${capitalize(sport)} • `
+            : ""
+        ) +
         (exercise.name || `Exercise ${index + 1}`);
 
       exerciseSel.appendChild(opt);
@@ -772,7 +1132,10 @@ function getSelectedExercise(value, sportMode) {
   try {
     const [sport, index] = JSON.parse(value);
 
-    if (sportMode !== "random" && sportMode !== sport) {
+    if (
+      sportMode !== "random" &&
+      sportMode !== sport
+    ) {
       return null;
     }
 
@@ -793,7 +1156,8 @@ function getSelectedExercise(value, sportMode) {
 }
 
 function updateTrainingFooter() {
-  const footer = screenMain.querySelector(".foot small");
+  const footer =
+    screenMain.querySelector(".foot small");
 
   if (!footer) return;
 
@@ -855,6 +1219,8 @@ function renderHistoryWeight(
   const weight =
     normalizeMeasurement(rawWeight);
 
+  // No weight and no arrow for unmeasured sessions.
+
   if (!weight) return "";
 
   const arrow = renderWeightArrow(
@@ -873,58 +1239,17 @@ function renderHistoryWeight(
 function updateHistoryBmi(items = []) {
   if (!historyBmiEl || !historyWeightEl) return;
 
-  // Current measurements come from the active session
-  // or the last saved profile.
+  // Header always displays the last known measurement.
+  // It is independent of the latest session having a weight.
 
-  const weight = normalizeMeasurement(
-    workout.running
-      ? workout.weight
-      : profile?.weight
-  );
+  const reference = getMeasurementReference(items);
 
-  const height = normalizeMeasurement(
-    workout.running
-      ? workout.height
-      : profile?.height
-  );
+  const weight = reference.weight;
 
-  // Sort recorded measurements from newest to oldest.
+  const previousWeight =
+    reference.previousWeight;
 
-  const recordedWeights = [...items]
-    .sort(
-      (a, b) => Number(b.date) - Number(a.date)
-    )
-    .map(
-      (item) => normalizeMeasurement(item.weight)
-    )
-    .filter(
-      (value) => value > 0
-    );
-
-  const latestRecordedWeight =
-    recordedWeights[0] || 0;
-
-  // If the current weight matches the latest recorded weight,
-  // compare it with the preceding recorded measurement.
-  // During an active session compare against the latest
-  // completed session.
-
-  let previousWeight = 0;
-
-  if (workout.running) {
-    previousWeight = latestRecordedWeight;
-
-  } else if (
-    weight &&
-    weight === latestRecordedWeight
-  ) {
-    previousWeight = recordedWeights[1] || 0;
-
-  } else {
-    previousWeight = latestRecordedWeight;
-  }
-
-  // Current weight displayed immediately to the left of BMI.
+  const bmi = reference.lastBmi;
 
   historyWeightEl.hidden = !weight;
 
@@ -935,27 +1260,51 @@ function updateHistoryBmi(items = []) {
     `
     : "";
 
-  // BMI = weight in kg / height in metres squared.
+  const weightDate = formatMeasurementDate(
+    reference.weightMeasuredAt
+  );
 
-  const bmi =
-    weight && height
-      ? weight / ((height / 100) ** 2)
-      : 0;
+  historyWeightEl.title = weightDate
+    ? `Last weight measurement: ${weightDate}`
+    : "Last known weight";
 
-  const visible =
-    Number.isFinite(bmi) && bmi > 0;
+  // Preserve the last calculated BMI.
+  // Sessions without new weight do not change its date.
+
+  const visible = Boolean(
+    weight &&
+    normalizeMeasurement(bmi?.value)
+  );
 
   historyBmiEl.hidden = !visible;
 
-  historyBmiEl.textContent =
-    visible
-      ? `BMI ${bmi.toFixed(1)}`
-      : "";
+  if (visible) {
+    const measuredAt = formatMeasurementDate(
+      bmi.measuredAt
+    );
 
-  historyBmiEl.title =
-    visible
-      ? "BMI from latest saved weight and height"
-      : "";
+    historyBmiEl.innerHTML = `
+      <span>BMI ${Number(bmi.value).toFixed(1)}</span>
+
+      ${
+        measuredAt
+          ? `<span class="hery-bmi-date">(${escapeHtml(measuredAt)})</span>`
+          : ""
+      }
+    `;
+
+    historyBmiEl.title =
+      `Last measured BMI` +
+      (
+        measuredAt
+          ? ` — ${measuredAt}`
+          : " — measurement date unknown"
+      );
+
+  } else {
+    historyBmiEl.textContent = "";
+    historyBmiEl.title = "";
+  }
 
   const headerMetrics =
     $("#historyHeaderMetrics");
@@ -970,7 +1319,9 @@ function updateHistoryBmi(items = []) {
 async function loadProfile() {
   return new Promise((resolve) => {
     const tx = db.transaction("profile", "readonly");
-    const req = tx.objectStore("profile").get("user");
+
+    const req =
+      tx.objectStore("profile").get("user");
 
     req.onsuccess = () => {
       resolve(req.result?.data || null);
@@ -1021,7 +1372,9 @@ async function loadTrainings() {
 async function readRuntime() {
   return new Promise((resolve) => {
     const tx = db.transaction("runtime", "readonly");
-    const req = tx.objectStore("runtime").get("current");
+
+    const req =
+      tx.objectStore("runtime").get("current");
 
     req.onsuccess = () => {
       resolve(req.result || null);
@@ -1041,6 +1394,8 @@ async function writeRuntime(payload) {
     });
 
     tx.oncomplete = () => resolve(true);
+    tx.onerror = () => resolve(false);
+    tx.onabort = () => resolve(false);
   });
 }
 
@@ -1127,7 +1482,12 @@ async function resumeIfRuntimeActive() {
 
   if (!rt?.running || !rt.startedAt) return;
 
+  const reference = getMeasurementReference(
+    await getHistoryAll()
+  );
+
   workout.running = true;
+
   workout.startedAt = Number(rt.startedAt);
 
   workout.currentSport =
@@ -1135,7 +1495,8 @@ async function resumeIfRuntimeActive() {
     Object.keys(trainings?.sports || { bike: 1 })[0];
 
   // Restore session options and measurements.
-  // Legacy runtime records fall back to the existing profile.
+  // Legacy runtime records without measurements remain unmeasured.
+  // Reference values are restored separately.
 
   workout.sportMode =
     rt.sportMode ?? workout.currentSport;
@@ -1144,19 +1505,54 @@ async function resumeIfRuntimeActive() {
     rt.exerciseMode ?? "random";
 
   workout.weight = normalizeMeasurement(
-    rt.weight ?? profile?.weight
+    rt.weight
   );
 
   workout.height = normalizeMeasurement(
-    rt.height ?? profile?.height
+    rt.height
+  );
+
+  workout.heightMeasured =
+    rt.heightMeasured === true;
+
+  workout.bmi = workout.weight
+    ? (
+        Object.prototype.hasOwnProperty.call(rt, "bmi")
+          ? normalizeMeasurement(rt.bmi) || null
+          : calculateBmi(rt.weight, rt.height)
+      )
+    : null;
+
+  workout.measurementAt = workout.weight
+    ? (
+        normalizeMeasurementDate(rt.measurementAt) ||
+        workout.startedAt
+      )
+    : null;
+
+  workout.previousWeight = normalizeMeasurement(
+    rt.previousWeight
+  );
+
+  workout.referenceWeight = normalizeMeasurement(
+    rt.referenceWeight || reference.weight
+  );
+
+  workout.referenceHeight = normalizeMeasurement(
+    rt.referenceHeight || reference.height
   );
 
   if (sessionWeightEl) {
-    sessionWeightEl.value = String(workout.weight);
+    sessionWeightEl.value = workout.weight
+      ? String(workout.weight)
+      : "";
   }
 
   if (sessionHeightEl) {
-    sessionHeightEl.value = String(workout.height);
+    sessionHeightEl.value =
+      workout.heightMeasured && workout.height
+        ? String(workout.height)
+        : "";
   }
 
   sportSel.value = workout.currentSport;
@@ -1184,6 +1580,7 @@ async function resumeIfRuntimeActive() {
 
   if (!rt.travelName) {
     await writeRuntime({
+      ...rt,
       running: true,
       startedAt: workout.startedAt,
       sport: workout.currentSport,
@@ -1192,7 +1589,13 @@ async function resumeIfRuntimeActive() {
       sportMode: workout.sportMode,
       exerciseMode: workout.exerciseMode,
       weight: workout.weight,
-      height: workout.height
+      height: workout.height,
+      heightMeasured: workout.heightMeasured,
+      bmi: workout.bmi,
+      measurementAt: workout.measurementAt,
+      previousWeight: workout.previousWeight,
+      referenceWeight: workout.referenceWeight,
+      referenceHeight: workout.referenceHeight
     });
   }
 
@@ -1300,7 +1703,9 @@ async function getTodayTotalSeconds() {
 
   return new Promise((resolve) => {
     const tx = db.transaction("history", "readonly");
-    const req = tx.objectStore("history").getAll();
+
+    const req =
+      tx.objectStore("history").getAll();
 
     req.onsuccess = () => {
       const total = (req.result || [])
@@ -1598,6 +2003,30 @@ async function saveSession(
 ) {
   const now = Date.now();
 
+  // Capture session measurements before asynchronous operations.
+
+  const sessionWeight =
+    normalizeMeasurement(workout.weight);
+
+  const sessionHeight =
+    normalizeMeasurement(workout.height);
+
+  const sessionBmi = sessionWeight
+    ? normalizeMeasurement(workout.bmi) || null
+    : null;
+
+  const sessionMeasurementAt =
+    workout.measurementAt;
+
+  const sessionPreviousWeight =
+    workout.previousWeight;
+
+  const sessionHeightMeasured =
+    workout.heightMeasured === true;
+
+  const sessionSport =
+    workout.currentSport;
+
   const todayTotalBefore =
     await getTodayTotalSeconds();
 
@@ -1612,17 +2041,44 @@ async function saveSession(
 
     // Existing history store and primary key are unchanged.
     // Weight and height are optional record properties.
+    // Unmeasured sessions contain no recorded weight or BMI.
 
-    tx.objectStore("history").put({
+    const record = {
       id: now,
       date: now,
       duration: seconds,
       fullDay,
-      sport: workout.currentSport,
-      travelName: travelName || null,
-      weight: workout.weight,
-      height: workout.height
-    });
+      sport: sessionSport,
+      travelName: travelName || null
+    };
+
+    // Save weight only when explicitly entered.
+
+    if (sessionWeight > 0) {
+      record.weight = sessionWeight;
+
+      record.measurementAt =
+        sessionMeasurementAt || now;
+
+      record.previousWeight =
+        sessionPreviousWeight || 0;
+    }
+
+    // Height may be explicitly entered or used as a BMI reference.
+
+    if (sessionHeight > 0) {
+      record.height = sessionHeight;
+
+      record.heightMeasured =
+        sessionHeightMeasured;
+    }
+
+    // Explicit null prevents accidental BMI reconstruction
+    // for a session that did not have a new measurement.
+
+    record.bmi = sessionBmi;
+
+    tx.objectStore("history").put(record);
 
     tx.oncomplete = () => resolve(fullDay);
   });
@@ -1666,13 +2122,19 @@ function updateMetrics() {
       ? getElapsedSecs()
       : workout.sessionSecs;
 
+  // Use the last known weight for calorie estimation.
+  // This does not constitute a new weight measurement.
+  // 70 kg is exclusively the original estimation fallback.
+
+  const estimationWeight =
+    normalizeMeasurement(workout.weight) ||
+    normalizeMeasurement(workout.referenceWeight) ||
+    normalizeMeasurement(profile?.weight) ||
+    70;
+
   const cals = calcCalories(
     sport,
-    (
-      workout.running
-        ? workout.weight
-        : profile?.weight
-    ) || 70,
+    estimationWeight,
     elapsed
   );
 
@@ -1687,14 +2149,20 @@ function updateMetrics() {
     msg += ` • Distance ≈ ${km} km`;
   }
 
-  const weight = normalizeMeasurement(
-    workout.running
-      ? workout.weight
-      : profile?.weight
-  );
+  const measuredWeight =
+    normalizeMeasurement(workout.weight);
 
-  if (weight) {
-    msg += ` • Weight: ${formatMeasurement(weight)} kg`;
+  const referenceWeight =
+    normalizeMeasurement(workout.referenceWeight) ||
+    normalizeMeasurement(profile?.weight);
+
+  if (measuredWeight) {
+    msg +=
+      ` • Weight: ${formatMeasurement(measuredWeight)} kg`;
+
+  } else if (referenceWeight) {
+    msg +=
+      ` • Last weight: ${formatMeasurement(referenceWeight)} kg`;
   }
 
   caloriesEl.textContent = msg;
@@ -1704,28 +2172,79 @@ function updateMetrics() {
 async function handleSaveProfile() {
   const gender = obGender.value;
 
-  const weight =
-    parseFloat(obWeight.value || "0");
+  // Weight and height can also be omitted during onboarding.
+  // This allows training before the first measurement.
 
-  const height =
-    parseFloat(obHeight.value || "0");
+  const weight = normalizeMeasurement(
+    obWeight.value
+  );
 
-  if (!weight || !height) {
+  const height = normalizeMeasurement(
+    obHeight.value
+  );
+
+  const invalidWeight =
+    obWeight.validity.badInput ||
+    Number(obWeight.value) < 0 ||
+    (
+      weight > 0 &&
+      (
+        obWeight.validity.rangeUnderflow ||
+        obWeight.validity.rangeOverflow
+      )
+    );
+
+  const invalidHeight =
+    obHeight.validity.badInput ||
+    Number(obHeight.value) < 0 ||
+    (
+      height > 0 &&
+      (
+        obHeight.validity.rangeUnderflow ||
+        obHeight.validity.rangeOverflow
+      )
+    );
+
+  if (invalidWeight || invalidHeight) {
     speakText(
-      "Please fill weight and height.",
+      "Please enter valid measurements or leave them empty.",
       "en"
     );
 
     return;
   }
 
-  profile = {
-    gender,
+  const now = Date.now();
+
+  const bmi = calculateBmi(
     weight,
     height
+  );
+
+  const nextProfile = {
+    gender,
+    weight,
+    height,
+
+    weightMeasuredAt:
+      weight ? now : null,
+
+    heightMeasuredAt:
+      height ? now : null,
+
+    previousWeight: 0,
+
+    lastBmi: bmi
+      ? {
+          value: bmi,
+          measuredAt: now,
+          weight,
+          height
+        }
+      : null
   };
 
-  if (!(await saveProfile(profile))) {
+  if (!(await saveProfile(nextProfile))) {
     speakText(
       "Profile could not be saved.",
       "en"
@@ -1734,7 +2253,9 @@ async function handleSaveProfile() {
     return;
   }
 
-  syncMeasurementInputs();
+  profile = nextProfile;
+
+  await syncMeasurementInputs();
 
   toggleScreens(true);
 
@@ -2311,39 +2832,100 @@ async function startWorkoutInternal() {
   }
 
   // Validate session measurements.
-  // Zero means that the measurement is unavailable.
+  // Zero or an empty field means no new measurement.
 
   if (
     !sessionWeightEl?.checkValidity() ||
     !sessionHeightEl?.checkValidity()
   ) {
     statusEl.textContent =
-      "Enter a valid weight and height (0 if unknown).";
+      "Enter valid measurements or leave them empty.";
 
     return;
   }
 
+  // Read actual input values, never placeholder values.
+
+  const enteredWeight = normalizeMeasurement(
+    sessionWeightEl.value
+  );
+
+  const enteredHeight = normalizeMeasurement(
+    sessionHeightEl.value
+  );
+
   setWorkoutSelectorsLocked(true);
 
-  const measurement = {
-    weight: normalizeMeasurement(
-      sessionWeightEl.value
-    ),
+  playBtn.disabled = true;
 
-    height: normalizeMeasurement(
-      sessionHeightEl.value
-    )
-  };
+  // Retrieve the last known measurements independently
+  // of whether the previous training session had a weight.
+
+  const reference = getMeasurementReference(
+    await getHistoryAll()
+  );
+
+  const measurementDate = Date.now();
+
+  const effectiveWeight =
+    enteredWeight || reference.weight;
+
+  const effectiveHeight =
+    enteredHeight || reference.height;
+
+  // BMI is calculated only when a new weight is entered.
+  // The last known height may be reused.
+
+  const sessionBmi = enteredWeight
+    ? calculateBmi(
+        enteredWeight,
+        effectiveHeight
+      )
+    : null;
 
   // Preserve all existing profile properties.
+  // Empty fields must never overwrite known measurements.
 
   const nextProfile = {
     ...profile,
-    ...measurement
+
+    weight: effectiveWeight,
+
+    height: effectiveHeight,
+
+    weightMeasuredAt:
+      enteredWeight
+        ? measurementDate
+        : reference.weightMeasuredAt,
+
+    heightMeasuredAt:
+      enteredHeight
+        ? measurementDate
+        : reference.heightMeasuredAt,
+
+    previousWeight:
+      enteredWeight
+        ? reference.weight
+        : reference.previousWeight,
+
+    // The date of the last BMI must not change
+    // when the session has no new weight.
+
+    lastBmi:
+      sessionBmi
+        ? {
+            value: sessionBmi,
+            measuredAt: measurementDate,
+            weight: enteredWeight,
+            height: effectiveHeight
+          }
+        : reference.lastBmi
   };
 
   if (!(await saveProfile(nextProfile))) {
     setWorkoutSelectorsLocked(false);
+
+    playBtn.disabled = false;
 
     statusEl.textContent =
       "Measurements could not be saved. Please retry.";
@@ -2354,9 +2936,39 @@ async function startWorkoutInternal() {
   profile = nextProfile;
 
   // Keep a session-specific measurement snapshot.
+  // Reference weight is never recorded as a new measurement.
 
-  workout.weight = measurement.weight;
-  workout.height = measurement.height;
+  workout.weight = enteredWeight;
+
+  workout.height =
+    enteredHeight ||
+    (
+      enteredWeight
+        ? effectiveHeight
+        : 0
+    );
+
+  workout.heightMeasured =
+    enteredHeight > 0;
+
+  workout.bmi = sessionBmi;
+
+  workout.measurementAt =
+    enteredWeight
+      ? measurementDate
+      : null;
+
+  workout.previousWeight =
+    enteredWeight
+      ? reference.weight
+      : 0;
+
+  workout.referenceWeight =
+    effectiveWeight;
+
+  workout.referenceHeight =
+    effectiveHeight;
+
   workout.sportMode = sportMode;
   workout.exerciseMode = exerciseMode;
 
@@ -2406,22 +3018,55 @@ async function startWorkoutInternal() {
   );
 
   playBtn.disabled = true;
-  stopBtn.disabled = false;
-  skipBtn.disabled = false;
+  stopBtn.disabled = true;
+  skipBtn.disabled = true;
 
-  await writeRuntime({
+  const runtimeSaved = await writeRuntime({
     running: true,
     startedAt: workout.startedAt,
     sport: workout.currentSport,
     langPref: langModeSel.value || "random",
     travelName: activeTravelName,
+
     sportMode: workout.sportMode,
     exerciseMode: workout.exerciseMode,
+
     weight: workout.weight,
-    height: workout.height
+    height: workout.height,
+    heightMeasured: workout.heightMeasured,
+    bmi: workout.bmi,
+    measurementAt: workout.measurementAt,
+    previousWeight: workout.previousWeight,
+
+    referenceWeight: workout.referenceWeight,
+    referenceHeight: workout.referenceHeight
   });
 
+  if (!runtimeSaved) {
+    workout.running = false;
+
+    activeTravelName = null;
+
+    sportSel.value = sportMode;
+
+    populateExerciseOptions(exerciseMode);
+
+    setWorkoutSelectorsLocked(false);
+
+    playBtn.disabled = false;
+
+    statusEl.textContent =
+      "Session could not be initialized. Please retry.";
+
+    return;
+  }
+
+  stopBtn.disabled = false;
+  skipBtn.disabled = false;
+
   nextExercise();
+
+  updateMetrics();
 
   scheduleTravelTracking(activeTravelName);
 
@@ -2622,10 +3267,6 @@ async function stopWorkout() {
 
   populateExerciseOptions(workout.exerciseMode);
 
-  setWorkoutSelectorsLocked(false);
-
-  syncMeasurementInputs();
-
   if (workout.tickId) {
     clearInterval(workout.tickId);
   }
@@ -2654,6 +3295,16 @@ async function stopWorkout() {
     clearRuntime(),
     releaseScreenWakeLock()
   ]);
+
+  // Reset the measurement fields to empty.
+  // Keep the last known values as placeholders only.
+
+  const reference = await syncMeasurementInputs();
+
+  workout.referenceWeight = reference.weight;
+  workout.referenceHeight = reference.height;
+
+  setWorkoutSelectorsLocked(false);
 
   await updateWeeklyChip();
 
@@ -2904,30 +3555,39 @@ async function openHistory() {
     (a, b) => Number(b.date) - Number(a.date)
   );
 
-  // Display BMI only if both measurements are available.
+  // Display the last known weight and BMI.
   // Current weight and its arrow appear before BMI.
+  // BMI date remains unchanged on unmeasured sessions.
 
   updateHistoryBmi(items);
 
   // Calculate the preceding known weight for every session.
   // Records without weight are skipped without being modified.
+  // Use measurement dates independently of edited session dates.
 
   const previousWeights = new Map();
 
   let previousWeight = 0;
 
-  for (const item of [...items].reverse()) {
-    previousWeights.set(
-      item.id,
-      previousWeight
-    );
+  const measurementItems = [...items].sort(
+    (a, b) =>
+      (getRecordMeasurementDate(a) || 0) -
+      (getRecordMeasurementDate(b) || 0)
+  );
 
+  for (const item of measurementItems) {
     const weight =
       normalizeMeasurement(item.weight);
 
-    if (weight) {
-      previousWeight = weight;
-    }
+    if (!weight) continue;
+
+    previousWeights.set(
+      item.id,
+      previousWeight ||
+        normalizeMeasurement(item.previousWeight)
+    );
+
+    previousWeight = weight;
   }
 
   if (!items.length) {
@@ -3075,6 +3735,8 @@ function renderHistItem(
             View travel
           </button>
         `;
+
+  // A history row displays weight only when measured.
 
   return `
     <div
@@ -3451,7 +4113,7 @@ const TRAININGS_FALLBACK = {
       es: ["¡Sigue!", "¡Fuerza!"],
       zh: ["坚持!", "加油!"],
       ja: ["続けて!", "頑張れ!"],
-      ru: ["Держись!", "Продолжай!"],
+      ru: ["Продолжай!", "Держись!"],
       mg: ["Tohizo!", "Mahereza!"]
     },
 
@@ -3518,7 +4180,7 @@ const TRAININGS_FALLBACK = {
           es: "Postura baja, rodillas hacia fuera.",
           zh: "马步下沉，膝外撑，背直。",
           ja: "馬歩を低く、膝を外へ。",
-          ru: "Низкая стойка, колени наружу.",
+          ru: "Ма бу низко, колени наружу.",
           mg: "Mijanòna ambany, avoahy ny lohalika ary mahitsio ny lamosina."
         }
       }]
@@ -3555,7 +4217,7 @@ const TRAININGS_FALLBACK = {
           fr: "Coudes sous épaules, gainage serré, dos plat.",
           es: "Codos bajo hombros, core firme.",
           zh: "肘在肩下，核心收紧，背平直。",
-          ja: "肘は肩の真下、体幹を締める。",
+          ja: "肘を肩の真下に、体幹を締める。",
           ru: "Локти под плечами, корпус в тонусе.",
           mg: "Ataovy eo ambanin'ny soroka ny kiho, henjana ny kibo ary mahitsy ny lamosina."
         }
